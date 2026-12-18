@@ -87,6 +87,28 @@ struct Args {
     /// Upstream health path probed ahead of the built-in defaults; repeat to try several in order
     #[arg(long = "upstream-health-path", value_name = "PATH")]
     upstream_health_paths: Vec<String>,
+    /// Hold startup and `GET /ready` on the metrics port until the function's declared HTTP health check returns its expected status. A 401, 403, 404, or 405 from a check equal to the NVCF default (`/v2/health/ready` on the upstream port) falls back to the upstream health paths
+    #[arg(long, default_value_t = false, env = "PYLON_READINESS_GATE")]
+    readiness_gate: bool,
+    /// Path of the declared health check used by --readiness-gate
+    #[arg(long, env = "INFERENCE_HEALTH_ENDPOINT", value_name = "PATH")]
+    readiness_health_path: Option<String>,
+    /// Port of the declared health check. Defaults to the upstream port
+    #[arg(long, env = "INFERENCE_HEALTH_PORT", value_name = "PORT")]
+    readiness_health_port: Option<String>,
+    /// Protocol of the declared health check. --readiness-gate checks only HTTP
+    #[arg(long, env = "INFERENCE_HEALTH_PROTOCOL", value_name = "PROTOCOL")]
+    readiness_health_protocol: Option<String>,
+    /// Status the declared health check must return. Defaults to 200
+    #[arg(
+        long,
+        env = "INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE",
+        value_name = "STATUS"
+    )]
+    readiness_health_expected_status: Option<String>,
+    /// Timeout of each declared health check probe, as an ISO-8601 duration such as `PT10S`. Defaults to the bringup canary timeout
+    #[arg(long, env = "INFERENCE_HEALTH_TIMEOUT", value_name = "DURATION")]
+    readiness_health_timeout: Option<String>,
     /// How long startup retries the upstream health probe before exiting. `0` probes once.
     /// Defaults to INFERENCE_READY_TIMEOUT when set, otherwise 60000
     #[arg(long, value_name = "MS")]
@@ -106,7 +128,7 @@ struct Args {
     /// Interval between active canary requests in milliseconds. Models with request progress within the interval skip the canary. `0` disables active canaries
     #[arg(long, default_value_t = 5000, value_name = "MS")]
     active_canary_interval_ms: u64,
-    /// Canary `max_tokens`. Generating more tokens than this is runaway generation; exact usage overrides the output estimate
+    /// Canary `max_tokens`. A reply over it still passes
     #[arg(long, default_value_t = 16, value_name = "TOKENS")]
     canary_max_generation_threshold: u32,
     /// Initial calibration request count; doubles after each completed load step
@@ -115,7 +137,7 @@ struct Args {
     /// Maximum approximate prompt units used by the calibration load ramp
     #[arg(long, default_value_t = 4096, value_name = "N")]
     calibration_prompt_units: usize,
-    /// Maximum concurrent requests used during calibration
+    /// Maximum concurrent requests used during calibration, and the number of warm-up requests sent at once in each warm-up round
     #[arg(long, default_value_t = 4, value_name = "N")]
     calibration_max_concurrency: usize,
     /// Timeout for canary requests in milliseconds. A canary that times out or gets an overload reply while requests for any model name on this Pylon make progress does not mark the model unavailable; this assumes the names share workers, as aliases do
@@ -129,6 +151,15 @@ struct Args {
         value_name = "MS"
     )]
     bringup_calibration_timeout_ms: Option<u64>,
+    /// Total time in milliseconds for the unmeasured warm-up rounds sent before a model's calibration ramp. Slow rounds repeat, at most 4, until one completes within one request's share of the first calibration step's limit, so a slow first request on a new engine does not end the first measured step. A warm-up that gets an error or does not finish in time is logged and the ramp runs
+    #[arg(
+        long,
+        env = "PYLON_BRINGUP_WARMUP_TIMEOUT_MS",
+        default_value_t = 60_000,
+        value_parser = clap::value_parser!(u64).range(1..),
+        value_name = "MS"
+    )]
+    bringup_warmup_timeout_ms: u64,
     /// Upstream HTTP path to poll for KV-cache stats. Omit to disable KV metric polling
     #[arg(long, value_name = "PATH")]
     kv_cache_stats_path: Option<String>,
@@ -147,6 +178,27 @@ struct Args {
     /// Minimum interval between stat updates triggered by request state changes
     #[arg(long, default_value_t = 10, value_name = "MS")]
     stats_update_coalesce_ms: u64,
+    /// Longest wait to open a stargate discovery watch or to receive its next
+    /// snapshot before reconnecting it. Keep it at least 3x the router's
+    /// --watch-heartbeat-ms; 0 disables the bound
+    #[arg(
+        long,
+        default_value_t = pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT.as_millis() as u64,
+        env = "PYLON_WATCH_IDLE_TIMEOUT_MS",
+        value_name = "MS"
+    )]
+    watch_idle_timeout_ms: u64,
+    /// Longest wait to open a stargate registration stream, or for its router
+    /// to ack an update, before reconnecting the stream. A router can take its
+    /// --reverse-tunnel-connect-timeout-ms plus 30 s to ack, so keep it above
+    /// that; 0 disables the bound
+    #[arg(
+        long,
+        default_value_t = pylon_lib::DEFAULT_REGISTRATION_ACK_TIMEOUT.as_millis() as u64,
+        env = "PYLON_REGISTRATION_ACK_TIMEOUT_MS",
+        value_name = "MS"
+    )]
+    registration_ack_timeout_ms: u64,
     /// Static auth token for registration and reverse tunnel handshake
     #[arg(long, env = "STARGATE_AUTH_TOKEN", value_name = "TOKEN")]
     auth_token: Option<String>,
@@ -181,6 +233,25 @@ struct Args {
         value_name = "CODES"
     )]
     pylon_retryable_upstream_status_codes: String,
+    /// Deprecated and ignored. Released launch specifications may still pass
+    /// it; Pylon now marks the listed statuses retryable without an upstream
+    /// header.
+    #[arg(
+        long,
+        hide = true,
+        action = clap::ArgAction::Set,
+        env = "PYLON_REQUIRE_UPSTREAM_RETRY_HEADER",
+        value_name = "BOOL"
+    )]
+    pylon_require_upstream_retry_header: Option<bool>,
+    /// Deprecated and ignored, like --pylon-require-upstream-retry-header.
+    #[arg(
+        long,
+        hide = true,
+        env = "PYLON_UPSTREAM_RETRY_HEADER",
+        value_name = "HEADER"
+    )]
+    pylon_upstream_retry_header: Option<String>,
     /// Convert upstream Retry-After responses into x-stargate-retry-after-ms
     #[arg(
         long,
@@ -266,8 +337,10 @@ struct Args {
     pylon_output_chunk_timeout_ms: u64,
     /// Longest wait for in-flight requests after SIGTERM, counted from the
     /// signal. It also bounds the window of up to 2 s that still accepts tunnel
-    /// streams and the final tunnel wait. Pylon needs up to 5 s more to stop, so set it
-    /// at least 5 s below the worker pod termination grace period
+    /// streams and the final tunnel wait, and the same drain of a router that
+    /// leaves the discovery topology, counted from when it left. Pylon needs up
+    /// to 5 s more to stop, so set it at least 5 s below the worker pod
+    /// termination grace period
     #[arg(
         long,
         default_value_t = pylon_lib::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT.as_millis() as u64,
@@ -343,6 +416,146 @@ mod tests {
         <Args as clap::Parser>::try_parse_from(args)
     }
 
+    // Long options and environment variables listed by `pylon --help` in
+    // v0.19.2 (d12dd96dfbefb63c7c405baa0d1feba4e14f397b), the oldest supported
+    // release. Released launch specifications may pass any of them. Do not
+    // regenerate from the candidate; retire entries only after the release
+    // leaves the support window and no retained release needs them.
+    const V0_19_2_LONG_OPTIONS: &[&str] = &[
+        "active-canary-interval-ms",
+        "auth-token",
+        "auth-token-file",
+        "backend-connectivity",
+        "bringup-calibration-timeout-ms",
+        "bringup-canary-timeout-ms",
+        "calibration-max-concurrency",
+        "calibration-prompt-units",
+        "calibration-requests",
+        "canary-max-generation-threshold",
+        "cluster-id",
+        "collect-quality-metrics",
+        "collect-quality-metrics-min-tokens",
+        "disable-bringup",
+        "do-calibration",
+        "engine-stats-stream",
+        "engine-stats-stream-path",
+        "force-chat-completions-include-usage",
+        "grpc-tls-ca-cert-path",
+        "inference-server-id",
+        "initial-input-tps",
+        "kv-cache-stats-path",
+        "max-engine-concurrency",
+        "metrics-host",
+        "metrics-port",
+        "min-update-interval-ms",
+        "model-discovery-poll-interval-ms",
+        "model-discovery-provider",
+        "model-discovery-request-timeout-ms",
+        "model-name",
+        "otel-endpoint",
+        "otel-service-name",
+        "output-token-calibration",
+        "pylon-local-connect-failures-retryable",
+        "pylon-priority-ceiling",
+        "pylon-propagate-retry-after",
+        "pylon-queue-mismatch-min-delta-ms",
+        "pylon-queue-mismatch-retry-after-ms",
+        "pylon-queue-mismatch-retry-enabled",
+        "pylon-queue-mismatch-tolerance-factor",
+        "pylon-require-upstream-retry-header",
+        "pylon-retryable-upstream-status-codes",
+        "pylon-upstream-backend",
+        "pylon-upstream-retry-header",
+        "quality-median-logprob-threshold-max",
+        "quality-output-compression-threshold-max",
+        "quality-output-degeneracy-threshold-min",
+        "quality-output-repetition-1gram-threshold-min",
+        "quality-output-repetition-2gram-threshold-min",
+        "quality-output-repetition-3gram-threshold-min",
+        "quality-output-tokens-threshold-min",
+        "quic-insecure",
+        "quic-listen-addr",
+        "stargate-address",
+        "tls-cert-path",
+        "tls-key-path",
+        "tunnel-protocol",
+        "upstream-health-path",
+        "upstream-health-wait-ms",
+        "upstream-http-base-url",
+    ];
+    const V0_19_2_ENV_VARS: &[&str] = &[
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_SERVICE_NAME",
+        "PYLON_LOCAL_CONNECT_FAILURES_RETRYABLE",
+        "PYLON_PRIORITY_CEILING",
+        "PYLON_PROPAGATE_RETRY_AFTER",
+        "PYLON_QUEUE_MISMATCH_MIN_DELTA_MS",
+        "PYLON_QUEUE_MISMATCH_RETRY_AFTER_MS",
+        "PYLON_QUEUE_MISMATCH_RETRY_ENABLED",
+        "PYLON_QUEUE_MISMATCH_TOLERANCE_FACTOR",
+        "PYLON_REQUIRE_UPSTREAM_RETRY_HEADER",
+        "PYLON_RETRYABLE_UPSTREAM_STATUS_CODES",
+        "PYLON_UPSTREAM_BACKEND",
+        "PYLON_UPSTREAM_RETRY_HEADER",
+        "STARGATE_AUTH_TOKEN",
+        "STARGATE_AUTH_TOKEN_FILE",
+        "STARGATE_GRPC_TLS_CA_CERT_PATH",
+        "STARGATE_QUIC_INSECURE",
+        "STARGATE_TLS_CERT_PATH",
+        "STARGATE_TLS_KEY_PATH",
+    ];
+
+    #[test]
+    fn released_cli_options_remain_accepted() {
+        let mut command = <Args as clap::CommandFactory>::command();
+        // Building adds the generated --help and --version options.
+        command.build();
+        let mut options = std::collections::BTreeSet::new();
+        let mut env_vars = std::collections::BTreeSet::new();
+        for arg in command.get_arguments() {
+            options.extend(arg.get_long());
+            options.extend(arg.get_all_aliases().into_iter().flatten());
+            if let Some(name) = arg.get_env() {
+                env_vars.insert(name.to_string_lossy().into_owned());
+            }
+        }
+        let missing_options: Vec<_> = V0_19_2_LONG_OPTIONS
+            .iter()
+            .filter(|option| !options.contains(**option))
+            .collect();
+        assert!(
+            missing_options.is_empty(),
+            "released pylon options are no longer accepted: {missing_options:?}; \
+             keep them as hidden deprecated options"
+        );
+        let missing_env_vars: Vec<_> = V0_19_2_ENV_VARS
+            .iter()
+            .filter(|name| !env_vars.contains(**name))
+            .collect();
+        assert!(
+            missing_env_vars.is_empty(),
+            "released pylon environment variables are no longer read: {missing_env_vars:?}"
+        );
+    }
+
+    #[test]
+    fn deprecated_retry_header_options_parse_and_are_reported() {
+        assert!(super::startup::deprecated_options(&parse_args("")).is_empty());
+        let args = parse_argv(&[
+            "--pylon-require-upstream-retry-header",
+            "false",
+            "--pylon-upstream-retry-header",
+            "x-retry",
+        ]);
+        assert_eq!(
+            super::startup::deprecated_options(&args),
+            [
+                "--pylon-require-upstream-retry-header",
+                "--pylon-upstream-retry-header"
+            ]
+        );
+    }
+
     #[test]
     fn cli_command_is_named_pylon() {
         assert_eq!(
@@ -389,13 +602,13 @@ mod tests {
     }
 
     #[test]
-    fn calibration_flags_declare_environment_bindings() {
+    fn liveness_timeouts_declare_environment_bindings() {
         let command = <Args as clap::CommandFactory>::command();
         for (id, env) in [
-            ("do_calibration", "PYLON_DO_CALIBRATION"),
+            ("watch_idle_timeout_ms", "PYLON_WATCH_IDLE_TIMEOUT_MS"),
             (
-                "bringup_calibration_timeout_ms",
-                "PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS",
+                "registration_ack_timeout_ms",
+                "PYLON_REGISTRATION_ACK_TIMEOUT_MS",
             ),
         ] {
             let argument = command
@@ -408,12 +621,60 @@ mod tests {
     }
 
     #[test]
+    fn calibration_flags_declare_environment_bindings() {
+        let command = <Args as clap::CommandFactory>::command();
+        for (id, env) in [
+            ("do_calibration", "PYLON_DO_CALIBRATION"),
+            (
+                "bringup_calibration_timeout_ms",
+                "PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS",
+            ),
+            (
+                "bringup_warmup_timeout_ms",
+                "PYLON_BRINGUP_WARMUP_TIMEOUT_MS",
+            ),
+        ] {
+            let argument = command
+                .get_arguments()
+                .find(|argument| argument.get_id() == id)
+                .unwrap_or_else(|| panic!("{id} argument should exist"));
+
+            assert_eq!(argument.get_env(), Some(std::ffi::OsStr::new(env)), "{id}");
+        }
+    }
+
+    #[test]
+    fn readiness_gate_flags_declare_environment_bindings() {
+        let command = <Args as clap::CommandFactory>::command();
+        for (id, env) in [
+            ("readiness_gate", "PYLON_READINESS_GATE"),
+            ("readiness_health_path", "INFERENCE_HEALTH_ENDPOINT"),
+            ("readiness_health_port", "INFERENCE_HEALTH_PORT"),
+            ("readiness_health_protocol", "INFERENCE_HEALTH_PROTOCOL"),
+            (
+                "readiness_health_expected_status",
+                "INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE",
+            ),
+            ("readiness_health_timeout", "INFERENCE_HEALTH_TIMEOUT"),
+        ] {
+            let argument = command
+                .get_arguments()
+                .find(|argument| argument.get_id() == id)
+                .unwrap_or_else(|| panic!("{id} argument should exist"));
+
+            assert_eq!(argument.get_env(), Some(std::ffi::OsStr::new(env)), "{id}");
+        }
+        assert!(!parse_args("").readiness_gate);
+    }
+
+    #[test]
     fn calibration_defaults_to_off_and_rejects_a_zero_step_limit() {
         let args = parse_args("");
 
         assert!(!args.do_calibration);
         assert_eq!(args.bringup_calibration_timeout_ms, None);
         assert!(try_parse_argv(&["--bringup-calibration-timeout-ms", "0"]).is_err());
+        assert!(try_parse_argv(&["--bringup-warmup-timeout-ms", "0"]).is_err());
     }
 
     #[test]

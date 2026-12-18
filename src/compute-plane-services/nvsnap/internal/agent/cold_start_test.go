@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -290,7 +291,16 @@ func TestConsiderColdStart_FinishesAHalfDoneColdStart(t *testing.T) {
 	pod.Annotations[webhook.ColdStartedAnnotation] = time.Now().UTC().Format(time.RFC3339)
 	kc := fake.NewSimpleClientset(pod)
 	a := &Agent{kubeClient: kc, log: logrus.New(), runtime: pidRuntime{pid: procPID(cmd)}}
-	a.criuRestorer().considerColdStart(context.Background(), pod)
+	c := a.criuRestorer()
+	// Child exit does not join the cold-start goroutine. Wait before
+	// startPlaceholder restores containerRoot, even on t.Fatal.
+	t.Cleanup(func() {
+		eventually(t, "the cold-start worker to finish", func() bool {
+			_, busy := c.attempted.Load("cold-start/" + string(pod.UID))
+			return !busy
+		})
+	})
+	c.considerColdStart(context.Background(), pod)
 	if !exited(cmd) {
 		t.Fatal("the idling container was not restarted")
 	}
@@ -393,5 +403,193 @@ func TestDisposeFailedPlaceholder_RetriesAFailureThatMayPass(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err != nil || !exited(cmd) {
 		t.Errorf("not restarted to start cold: marker %v", err)
+	}
+}
+
+// A restore refused because this node cannot resume the pod's paused NIXL
+// KV connector starts the workload cold in place, even in a pod its
+// controller would replace: a replacement could land on the same node and
+// be refused again.
+func TestCRIUAutoRestore_NIXLNodeRefusalStartsColdInPlace(t *testing.T) {
+	cmd, marker := startPlaceholder(t, "/bin/sh", "-c", "exec sleep 30")
+	pod := placeholderPod(ownedBy("ReplicaSet", true))
+	kc := fake.NewSimpleClientset(pod)
+	a := &Agent{kubeClient: kc, log: logrus.New(), runtime: pidRuntime{pid: procPID(cmd)}}
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		return nil, fmt.Errorf("%w: %w: no nixl-resume", errCheckpointUnavailable, errNIXLResumeUnavailable)
+	}
+	t.Cleanup(func() { restoreForRequest = prev })
+	ctx := context.Background()
+
+	a.criuRestorer().restore(ctx, pod.Namespace, pod.Name, pod.UID, "abc__20261008-101010", "inference", "", false)
+
+	got, err := kc.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("the pod was deleted: %v", err)
+	}
+	if !coldStarted(got) {
+		t.Error("the pod is not marked started cold")
+	}
+	if _, err := os.Stat(marker); err != nil || !exited(cmd) {
+		t.Errorf("not restarted to start cold: marker %v", err)
+	}
+}
+
+// A restored pod whose engine died, and which cannot be read for its
+// disposal, keeps its restore record, marked failed: the next event
+// retries only the disposal, so the failure is counted once, and the
+// record goes once the pod is disposed of.
+func TestFailRestored_KeepsTheRecordUntilTheDisposal(t *testing.T) {
+	pod := placeholderPod(ownedBy("ReplicaSet", true))
+	pod.Annotations[webhook.CRIURestoredAnnotation] = time.Now().UTC().Format(time.RFC3339)
+	pod.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	const id = "abc__20261008-101010"
+	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"},
+		Data: map[string]string{"state": "complete", "size": "1", "captures": "1", "checkpoint.0": id}}
+	kc := fake.NewSimpleClientset(pod, record)
+	readFails := true
+	kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, kruntime.Object, error) {
+		if readFails {
+			return true, nil, errors.New("the API server is unavailable")
+		}
+		return false, nil, nil
+	})
+	a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{CheckpointDir: t.TempDir()}}
+	c := a.criuRestorer()
+	ctx := context.Background()
+	if err := c.recordRestore(pod.UID, restoreRecord{Checkpoint: id, Container: "inference", Namespace: pod.Namespace, Pod: pod.Name}); err != nil {
+		t.Fatal(err)
+	}
+	fail := func() {
+		ref, ok, err := c.restoredBy(ctx, pod)
+		if err != nil || !ok {
+			t.Fatalf("restoredBy = %v, %v", ok, err)
+		}
+		c.failRestored(ctx, pod, ref, errors.New("the restored engine is gone"))
+	}
+
+	fail()
+	rec, ok := c.restoredRecordOf(pod.UID)
+	if !ok || !rec.Failed {
+		t.Fatalf("record = %+v, %v; want it kept, marked failed", rec, ok)
+	}
+	readFails = false
+	fail()
+	if _, ok := c.restoredRecordOf(pod.UID); ok {
+		t.Error("the record outlived the disposal")
+	}
+	if _, err := kc.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{}); err == nil {
+		t.Error("the placeholder was not disposed of")
+	}
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if got := cm.Data[groupRestoreFailuresKey]; got != "1" {
+		t.Errorf("restore failures = %q, want the failure counted once", got)
+	}
+}
+
+// A lone restore whose failure is recorded and whose placeholder is not
+// yet disposed of is disposed of on the pod's next event, even while the
+// container runtime cannot find the container (the engine probe would see
+// nothing gone).
+func TestConsiderRestored_DisposesAFailedRestoreWithoutTheProbe(t *testing.T) {
+	pod := placeholderPod(ownedBy("ReplicaSet", true))
+	pod.Annotations[webhook.CRIURestoredAnnotation] = time.Now().UTC().Format(time.RFC3339)
+	pod.Status.Phase = corev1.PodRunning
+	kc := fake.NewSimpleClientset(pod)
+	// pid 0: the runtime has no container to probe.
+	a := &Agent{kubeClient: kc, log: logrus.New(), runtime: pidRuntime{pid: 0}, config: Config{CheckpointDir: t.TempDir()}}
+	c := a.criuRestorer()
+	ctx := context.Background()
+	if err := c.recordRestore(pod.UID, restoreRecord{Checkpoint: "abc__20261008-101010", Container: "inference",
+		Namespace: pod.Namespace, Pod: pod.Name, Failed: true}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerRestored(ctx, pod)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := kc.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+		_, recorded := c.restoredRecordOf(pod.UID)
+		if err != nil && !recorded {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pod still there (%v) or record kept (%v)", err == nil, recorded)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A lone restore whose pod cannot be marked restored is disposed of, and
+// is observed as one that did not run, never as restored.
+func TestCRIUAutoRestore_AnUnmarkedRestoreIsNotObservedRestored(t *testing.T) {
+	defer func(r struct{ first, most, total time.Duration }) { markRestoredRetry = r }(markRestoredRetry)
+	markRestoredRetry = struct{ first, most, total time.Duration }{time.Millisecond, time.Millisecond, 50 * time.Millisecond}
+	cmd, _ := startPlaceholder(t, "/bin/sh", "-c", "exec sleep 30")
+	pod := placeholderPod(ownedBy("ReplicaSet", true))
+	kc := fake.NewSimpleClientset(pod)
+	kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, kruntime.Object, error) {
+		if strings.Contains(string(act.(k8stesting.PatchAction).GetPatch()), webhook.CRIURestoredAnnotation) {
+			return true, nil, errors.New("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	var logs strings.Builder
+	lg := logrus.New()
+	lg.SetOutput(&logs)
+	a := &Agent{kubeClient: kc, log: lg, runtime: pidRuntime{pid: procPID(cmd)}, config: Config{CheckpointDir: t.TempDir()}}
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) { return &RestoreResult{}, nil }
+	t.Cleanup(func() { restoreForRequest = prev })
+
+	a.criuRestorer().restore(context.Background(), pod.Namespace, pod.Name, pod.UID, "abc__20261008-101010", "inference", "", false)
+
+	if strings.Contains(logs.String(), "outcome=restored") {
+		t.Errorf("observed restored although the pod was never marked:\n%s", logs.String())
+	}
+	if !strings.Contains(logs.String(), "outcome=not-run") {
+		t.Errorf("the unmarked restore was not observed as not run:\n%s", logs.String())
+	}
+}
+
+// A lone restore whose pod is gone before the mark is not observed as
+// restored either: only a confirmed mark is. Both the fresh restore and
+// one found already done (errNotPlaceholder, unrecorded) are covered.
+func TestCRIUAutoRestore_ARestoreWhosePodIsGoneIsNotObservedRestored(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{{"fresh", nil}, {"found-restored", errNotPlaceholder}} {
+		t.Run(tc.name, func(t *testing.T) { aRestoreWhosePodIsGone(t, tc.err) })
+	}
+}
+
+func aRestoreWhosePodIsGone(t *testing.T, restoreErr error) {
+	defer func(r struct{ first, most, total time.Duration }) { markRestoredRetry = r }(markRestoredRetry)
+	markRestoredRetry = struct{ first, most, total time.Duration }{time.Millisecond, time.Millisecond, 50 * time.Millisecond}
+	cmd, _ := startPlaceholder(t, "/bin/sh", "-c", "exec sleep 30")
+	pod := placeholderPod(ownedBy("ReplicaSet", true))
+	kc := fake.NewSimpleClientset(pod)
+	var logs strings.Builder
+	lg := logrus.New()
+	lg.SetOutput(&logs)
+	a := &Agent{kubeClient: kc, log: lg, runtime: pidRuntime{pid: procPID(cmd)}, config: Config{CheckpointDir: t.TempDir()}}
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		_ = kc.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), pod.Namespace, pod.Name)
+		if restoreErr != nil {
+			return nil, restoreErr
+		}
+		return &RestoreResult{}, nil
+	}
+	t.Cleanup(func() { restoreForRequest = prev })
+
+	a.criuRestorer().restore(context.Background(), pod.Namespace, pod.Name, pod.UID, "abc__20261008-101010", "inference", "", false)
+
+	if strings.Contains(logs.String(), "outcome=restored") {
+		t.Errorf("observed restored although its pod was gone before the mark:\n%s", logs.String())
+	}
+	if !strings.Contains(logs.String(), "outcome=not-run") {
+		t.Errorf("the unmarked restore was not observed as not run:\n%s", logs.String())
 	}
 }

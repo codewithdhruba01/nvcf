@@ -68,6 +68,11 @@ const (
 	AdmitMissed   = "missed"
 )
 
+// FallbackNSCold is the reason of a fallback admission (AdmitFallback) of
+// a GPU pod that namespace capture admitted cold although its function
+// version has a record: it gets the cachedir.
+const FallbackNSCold = "ns-cold"
+
 var (
 	secondsBuckets = []float64{1, 2, 5, 10, 20, 30, 45, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200, 1800, 2700, 3600}
 	bytesBuckets   = []float64{1e6, 1e7, 1e8, 1e9, 5e9, 1e10, 2.5e10, 5e10, 1e11, 2.5e11, 5e11, 1e12, 2e12}
@@ -155,6 +160,17 @@ var (
 		Name:      "admissions_total",
 		Help:      "Webhook decisions for GPU pods of captured configurations, and why.",
 	}, []string{"decision", "reason"})
+
+	// PatchesDropped counts the webhook patches its own check of the
+	// patched pod refused (webhook.Mutate): the pod was admitted as it
+	// came, without the restore or the cachedir decoration it would have
+	// had. reason: "invalid-pod" (the patched pod breaks the API server's
+	// volume and mount rules) or "unappliable" (the patch does not apply).
+	PatchesDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "webhook_patches_dropped_total",
+		Help:      "Webhook patches dropped by the check of the patched pod; the pod was admitted unchanged.",
+	}, []string{"reason"})
 
 	// WebhookRequests counts the admission requests this agent's webhook
 	// answered, by HTTP status, and WebhookSeconds their time. Against the
@@ -262,12 +278,145 @@ var (
 )
 
 // lifecycleCollectors are registered with the agent's.
+// Node-local model cache (docs/design/node-model-cache.md).
+var (
+	// ModelCacheInits counts wrapped download inits that finished, by
+	// what filled the volume: seeded from the cache, downloaded, or the
+	// download failed.
+	ModelCacheInits = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "model_cache_inits_total",
+		Help:      "Model download inits the node cache wraps, by how the volume was filled: seeded, downloaded, failed.",
+	}, []string{"result"})
+
+	// ModelCacheOps counts the agent's cache operations: harvest (keep a
+	// finished download), fetch (copy a key from a peer), evict.
+	ModelCacheOps = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "model_cache_operations_total",
+		Help:      "Node model cache operations by kind (harvest, fetch, evict) and result (ok, error, skipped).",
+	}, []string{"op", "result"})
+
+	// RecordsRetired counts the group records the agents retired, by
+	// reason: idle (unused a week) or disk (a node's checkpoint disk short).
+	RecordsRetired = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "records_retired_total",
+		Help:      "Group records retired, by reason (idle, disk); the reaper then reclaims their checkpoints.",
+	}, []string{"reason"})
+
+	// RestoredWatchWrites counts the restored-pod watch entries written, by
+	// result (ok, failed): a failed write ends its restore unrouted.
+	RestoredWatchWrites = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "restored_watch_writes_total",
+		Help:      "Restored-pod watch entries written by restores, by result (ok, failed); a failed write ends its restore before its routes.",
+	}, []string{"result"})
+
+	// RestoredWatchRemovals counts the watch entries the sweeps removed,
+	// by result (removed, failed).
+	RestoredWatchRemovals = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "restored_watch_removals_total",
+		Help:      "Restored-pod watch entries of pods proven gone that the node sweeps removed, by result (removed, failed).",
+	}, []string{"result"})
+
+	// RestoredWatchEntries is the number of watch entries of this agent's
+	// node at its last sweep.
+	RestoredWatchEntries = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "restored_watch_entries",
+		Help:      "Restored-pod watch entries of this node's pods at the agent's last sweep.",
+	})
+
+	// ModelCacheBytes counts the bytes harvests and fetches wrote.
+	ModelCacheBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "model_cache_bytes_total",
+		Help:      "Bytes the node model cache wrote, by operation (harvest, fetch).",
+	}, []string{"op"})
+
+	// ModelCacheSourceInits counts wrapped model download inits by model
+	// (its ShareKey) and where the bytes of its volume came from: ngc (the
+	// init's own download from the registry), peer (another node's copy,
+	// streamed in) or node (this node's cache). A model downloaded by more
+	// than one init (source="ngc") is a duplicate download. Labels are
+	// bounded by the models the cluster runs: no pod or node names.
+	ModelCacheSourceInits = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "model_cache_source_inits_total",
+		Help:      "Model download inits the node cache wraps, by model (ShareKey) and source of the volume's bytes: ngc, peer, node.",
+	}, []string{"model", "source"})
+	// ModelCacheSourceBytes is ModelCacheSourceInits in bytes, with the
+	// bytes the agent fetched from peers into its cache (source="peer").
+	ModelCacheSourceBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "model_cache_source_bytes_total",
+		Help:      "Model bytes by model (ShareKey) and source: ngc (an init's own download), peer (from another node), node (seeded from this node's cache).",
+	}, []string{"model", "source"})
+
+	// NamespaceCaptureHoldModes counts decided namespace capture attempts
+	// by how they kept invocations away: "worker" (every NVCF worker held)
+	// or "edge" (the edge hold fallback), and by outcome. Both labels are
+	// bounded enums.
+	NamespaceCaptureHoldModes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "namespace_capture_hold_mode_total",
+		Help:      "Decided namespace capture attempts by hold mode (worker, edge) and outcome.",
+	}, []string{"mode", "outcome"})
+
+	// NamespaceCaptureRuleRecaptureSpent counts the rule recaptures of
+	// older-rule namespace records spent by refusals of the namespaces
+	// admission held for them, by the refusal's class (structural,
+	// transient): each leaves its configuration cold until its record is
+	// retired.
+	NamespaceCaptureRuleRecaptureSpent = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "namespace_capture_rule_recapture_spent_total",
+		Help:      "Rule recaptures of older-rule namespace records spent by refusals, by class (structural, transient); the configuration is cold until its record is retired.",
+	}, []string{"class"})
+)
+
+// Cold namespace cachedir (docs/ARCHITECTURE.md): what was left cold, and
+// why. Every label is a bounded enum.
+var (
+	// NSColdCaptureSkips counts cold namespace captures that published
+	// nothing: engine-unknown (its identity could not be read),
+	// still-changing (never quiet), source-changed (changed while copied),
+	// oversize, empty (no compile cache yet).
+	NSColdCaptureSkips = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "nscold_capture_skips_total",
+		Help:      "Cold namespace captures that published nothing, by reason (engine-unknown, still-changing, source-changed, oversize, empty).",
+	}, []string{"reason"})
+	// NSColdSeedSkips counts cold namespace pods admitted without a seed
+	// although their rank has a capture: target-unknown (the identity the
+	// pod runs as cannot be known from its spec).
+	NSColdSeedSkips = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "nscold_seed_skips_total",
+		Help:      "Cold namespace pods given no seed although their rank has a capture, by reason (target-unknown).",
+	}, []string{"reason"})
+	// NSColdRankReleases counts complete ranks released so the next pod
+	// captures them again: files-lost, node-gone, disk.
+	NSColdRankReleases = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "nscold_rank_releases_total",
+		Help:      "Complete cold namespace ranks released for a new capture, by reason (files-lost, node-gone, disk).",
+	}, []string{"reason"})
+)
+
 var lifecycleCollectors = []prometheus.Collector{
 	CaptureOutcomes, CapturePhaseSeconds, CaptureBytes,
 	RestoreOutcomes, RestorePhaseSeconds, RestoreFetches, RestoreFetchSeconds,
 	PodReadySeconds, PodStartSeconds, TeardownOutcomes, TeardownSeconds,
 	CaptureRecords, CaptureRecordOldestSeconds, CaptureRecordsUnrestored, InventoryLeader, InventoryScanTimestamp,
-	Admissions, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
+	Admissions, PatchesDropped, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
+	ModelCacheInits, ModelCacheOps, ModelCacheBytes, ModelCacheSourceInits, ModelCacheSourceBytes,
+	RecordsRetired, NamespaceCaptureHoldModes,
+	RestoredWatchWrites, RestoredWatchRemovals, RestoredWatchEntries,
+	NamespaceCaptureRuleRecaptureSpent,
+	NSColdCaptureSkips, NSColdSeedSkips, NSColdRankReleases,
 }
 
 // Ranks buckets an instance size: the label stays bounded for instances of
@@ -314,7 +463,42 @@ const (
 	// NoGPUProcessText: a multi-node instance's pod had no process on the
 	// GPU under the gpushare library to capture.
 	NoGPUProcessText = "no process of this pod runs on the gpu"
+	// ModelExpressVersionText: the workload loads its weights through a
+	// ModelExpress older than 0.7, which cannot release its state for a
+	// capture (the GPU tool's mx-pause refuses it). Not captured until
+	// the workload updates ModelExpress.
+	ModelExpressVersionText = "needs modelexpress >= 0.7"
+	// HostMemoryText: the GPU tool refused the suspend before the driver
+	// checkpoint, because the checkpoint would copy more GPU memory into
+	// host memory than the container's memory limit leaves room for (it
+	// would be OOM-killed). The tool rolled back: the workload runs as
+	// before, uncaptured.
+	HostMemoryText = "refused: the checkpoint would copy"
 )
+
+// The texts Reason classes as a capture that broke the workload it left
+// running: nvsnap's doing, which the capture alert counts.
+const (
+	// GPUFaultText: the node's kernel reported a GPU fault (an NVLink
+	// Xid) on the workload's GPUs between the start of a leave-running
+	// capture and its resume (internal/agent/kmsg.go).
+	GPUFaultText = "the kernel reported a gpu fault during the capture"
+	// ResumeStalledText: a leave-running capture resumed the workload, but
+	// it stopped serving after (internal/agent/resume_guard.go).
+	ResumeStalledText = "the workload stopped making progress after resume"
+)
+
+// FDIdentityText is in the GPU tool's refusal when the workload's process
+// may not call kcmp (a seccomp profile denies it), so gpushare cannot tell
+// NCCL's RDMA files or its exported memory fds from other files at the same
+// numbers (docker/agent/gpushare/gpushare.c, FD_IDENTITY_TEXT). The capture
+// is refused before anything is released; the workload runs on uncaptured.
+const FDIdentityText = "fd-identity-unavailable"
+
+// BundleUnavailableText starts the error of a restore that cannot run
+// because no node has the bundle version its checkpoint recorded (lower
+// case, as Reason matches it).
+const BundleUnavailableText = "bundle version unavailable"
 
 // Reason classes a failure's text into a bounded label value.
 func Reason(text string) string {
@@ -322,12 +506,28 @@ func Reason(text string) string {
 	switch {
 	case t == "":
 		return ""
-	// The workload's own doing, checked first: the rest of the text is
+	// An outcome the agent names itself, ahead of any text it carries
+	// (a peer's name may hold "mptcp" or "gpushare").
+	case strings.HasPrefix(t, BundleUnavailableText):
+		return "bundle_unavailable"
+	// A GPU fault the capture raised, next: a workload that exited, or
+	// stopped, after one did so because of it.
+	case strings.Contains(t, GPUFaultText):
+		return "gpu_xid"
+	// The workload's own doing, checked next: the rest of the text is
 	// what the capture ran into because of it.
 	case strings.Contains(t, WorkloadExitedText):
 		return "workload_exited"
 	case strings.Contains(t, NoGPUProcessText):
 		return "no_gpu_process"
+	case strings.Contains(t, ModelExpressVersionText):
+		return "modelexpress_version"
+	case strings.Contains(t, HostMemoryText):
+		return "host_memory"
+	case strings.Contains(t, ResumeStalledText):
+		return "resume_stalled"
+	case strings.Contains(t, FDIdentityText), strings.Contains(t, "gpushare_fd_identity"):
+		return "fd_identity"
 	case strings.Contains(t, "mptcp"):
 		return "mptcp"
 	case strings.Contains(t, "no nvsnap agent"):
@@ -440,6 +640,17 @@ func CountAdmission(decision, reason string) {
 	count("admissions", Admissions, decision, reason)
 }
 
+// Reasons a webhook patch is dropped (PatchesDropped).
+const (
+	PatchDroppedInvalidPod  = "invalid-pod"
+	PatchDroppedUnappliable = "unappliable"
+)
+
+// CountDroppedPatch counts a webhook patch dropped for reason.
+func CountDroppedPatch(reason string) {
+	count("webhook_patches_dropped", PatchesDropped, reason)
+}
+
 // ObserveGPUProbe counts the probe of one GPU.
 func ObserveGPUProbe(gpu, result, cudaError string) {
 	count("gpu_probes", GPUProbes, GPU(gpu), result, cudaError)
@@ -458,4 +669,91 @@ func SetBuildInfo(version string) {
 	}
 	BuildInfo.Reset()
 	BuildInfo.WithLabelValues(version).Set(1)
+}
+
+// CountModelCacheInit counts how a wrapped download init filled its
+// volume (seeded, downloaded, failed), held on first sight.
+func CountModelCacheInit(result string) {
+	count("model_cache_inits", ModelCacheInits, result)
+}
+
+// CountModelCacheOp counts a node model cache operation (harvest, fetch,
+// evict) by result, held on first sight.
+func CountModelCacheOp(op, result string) {
+	count("model_cache_operations", ModelCacheOps, op, result)
+}
+
+// CountRecordRetired counts a group record retired for reason, held on
+// first sight.
+func CountRecordRetired(reason string) {
+	count("records_retired", RecordsRetired, reason)
+}
+
+// CountRestoredWatchWrite counts a restored-pod watch entry write, held
+// on first sight.
+func CountRestoredWatchWrite(ok bool) {
+	count("restored_watch_writes", RestoredWatchWrites, map[bool]string{true: "ok", false: "failed"}[ok])
+}
+
+// CountRestoredWatchRemoval counts a sweep's removal of a watch entry,
+// held on first sight.
+func CountRestoredWatchRemoval(ok bool) {
+	count("restored_watch_removals", RestoredWatchRemovals, map[bool]string{true: "removed", false: "failed"}[ok])
+}
+
+// CountNSColdCaptureSkip counts a cold namespace capture that published
+// nothing, held on first sight.
+func CountNSColdCaptureSkip(reason string) {
+	count("nscold_capture_skips", NSColdCaptureSkips, reason)
+}
+
+// CountNSColdSeedSkip counts a cold namespace pod given no seed, held on
+// first sight.
+func CountNSColdSeedSkip(reason string) {
+	count("nscold_seed_skips", NSColdSeedSkips, reason)
+}
+
+// CountNSColdRankRelease counts a released cold namespace rank, held on
+// first sight.
+func CountNSColdRankRelease(reason string) {
+	count("nscold_rank_releases", NSColdRankReleases, reason)
+}
+
+// CountRuleRecaptureSpent counts a rule recapture spent by a refusal of
+// class, held on first sight.
+func CountRuleRecaptureSpent(class string) {
+	count("namespace_capture_rule_recapture_spent", NamespaceCaptureRuleRecaptureSpent, class)
+}
+
+// Sources of a model's bytes (ModelCacheSourceInits).
+const (
+	ModelSourceNGC  = "ngc"
+	ModelSourcePeer = "peer"
+	ModelSourceNode = "node"
+)
+
+// CountModelCacheSourceInit counts an init whose volume's n bytes of model
+// came from source, held on first sight.
+func CountModelCacheSourceInit(model, source string, n int64) {
+	count("model_cache_source_inits", ModelCacheSourceInits, model, source)
+	AddModelCacheSourceBytes(model, source, n)
+}
+
+// AddModelCacheSourceBytes adds n bytes of model from source, held on
+// first sight.
+func AddModelCacheSourceBytes(model, source string, n int64) {
+	if n <= 0 {
+		return
+	}
+	sight.observe("model_cache_source_bytes", []string{model, source}, func() { ModelCacheSourceBytes.WithLabelValues(model, source) },
+		func() { ModelCacheSourceBytes.WithLabelValues(model, source).Add(float64(n)) })
+}
+
+// AddModelCacheBytes adds the n bytes op wrote, held on first sight.
+func AddModelCacheBytes(op string, n int64) {
+	if n <= 0 {
+		return
+	}
+	sight.observe("model_cache_bytes", []string{op}, func() { ModelCacheBytes.WithLabelValues(op) },
+		func() { ModelCacheBytes.WithLabelValues(op).Add(float64(n)) })
 }

@@ -101,7 +101,7 @@ func CRIUCheckpointID(man checkpointstore.Manifest) string {
 func (m *Mutator) criuRestoreFor(ctx context.Context, pod *corev1.Pod, hash string, log logrus.FieldLogger) (string, checkpointstore.Manifest) {
 	var man checkpointstore.Manifest
 	var id string
-	if name := NamesOwnInstance(pod); name != "" {
+	if name := NamesOwnInstance(m.asAdmitted(ctx, pod)); name != "" {
 		log.WithField("env", name).Info("CRIU restore: the pod names its own instance in its configuration; it starts from the caches")
 		return "", man
 	}
@@ -302,6 +302,16 @@ func (m *Mutator) criuPlaceholderPatches(pod *corev1.Pod, checkpointID string, m
 	patches = append(patches, addVolumes(pod, vols)...)
 	patches = m.withHelperVolume(pod, patches)
 	patches = append(patches, addContainerMounts(i, c, mounts)...)
+	// A pod without GPUs had the bundle in every container when it was
+	// captured (companionToolsPatches); its placeholder keeps it there, the
+	// version the checkpoint recorded.
+	if gpuRequest(pod) == 0 {
+		for j := range pod.Spec.Containers {
+			if j != i {
+				patches = append(patches, addContainerMounts(j, &pod.Spec.Containers[j], []corev1.VolumeMount{toolsMount})...)
+			}
+		}
+	}
 	if pod.Annotations == nil {
 		patches = append(patches, PatchOp{Op: "add", Path: "/metadata/annotations", Value: map[string]string{}})
 	}
@@ -309,6 +319,12 @@ func (m *Mutator) criuPlaceholderPatches(pod *corev1.Pod, checkpointID string, m
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIURestoreAnnotation), Value: checkpointID},
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIURestoreContainerAnnotation), Value: c.Name},
 	)
+	// A GPU placeholder keeps the configuration a cold admission stamps
+	// (criuIdentityPatches), for the restore's trust check, which binds it
+	// to the record; not the cache rank stamps, a capture pod's.
+	if uri, ok := m.cacheURI(pod); ok && gpuRequest(pod) > 0 {
+		patches = append(patches, PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CacheURIAnnotation), Value: uri})
+	}
 	patches = append(patches, criuNodePreference(pod, man.CapturedOnNodes)...)
 	patches = append(patches, restoredGatePatches(pod)...)
 	return patches, nil
@@ -448,6 +464,11 @@ func jsonPointerEscape(s string) string {
 // startup step: it serves beside the main container for the pod's life,
 // like any other sidecar, and runs unchanged. Skipped, it would exit, be
 // restarted, and hold back every init container after it.
+//
+// Every init that writes a volume the checkpointed container mounts runs,
+// whatever its dump saw open: a dump shows only the files open at that
+// instant, and a restored engine reads its volumes again later (a lazily
+// loaded adapter, a tokenizer reload).
 func placeholderInitPatches(pod *corev1.Pod, group bool) []PatchOp {
 	if !group {
 		return nil
@@ -464,8 +485,9 @@ func placeholderInitPatches(pod *corev1.Pod, group bool) []PatchOp {
 		if init.Command != nil {
 			op = "replace"
 		}
+		reason := init.Name + " leaves nothing the pod's running containers read"
 		patches = append(patches, PatchOp{Op: op, Path: base + "/command",
-			Value: []string{HelperBin, "skip", "--reason", "restore placeholder: " + init.Name + " leaves nothing the pod's running containers read"}})
+			Value: []string{HelperBin, "skip", "--reason", "restore placeholder: " + reason}})
 		if init.Args != nil {
 			patches = append(patches, PatchOp{Op: "remove", Path: base + "/args"})
 		}

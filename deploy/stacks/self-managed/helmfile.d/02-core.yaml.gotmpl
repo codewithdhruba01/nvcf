@@ -73,6 +73,8 @@ releases:
     {{- end }}
     namespace: sis
     condition: icms.enabled
+    needs:
+      - api-keys/api-keys
     values:
       - ../global.yaml.gotmpl
       - ../secrets/{{ requiredEnv "HELMFILE_ENV" }}-secrets.yaml
@@ -287,7 +289,7 @@ releases:
       release-group: services
 
   - name: vanity-gateway
-    version: 0.16.0
+    version: 0.17.0
     namespace: nvcf
     condition: addons.vanityGateway.enabled
     inherit:

@@ -174,6 +174,12 @@ Error handling is centralized. Do not add local equivalents.
   loader. A route declares its own `errorComponent` only when it needs
   recovery the global fallback cannot give, and that exception is recorded
   here.
+- Copy for a specific status goes in `RouteErrorFallback`, which branches on
+  `HttpError.status` and delegates to a sibling component. A 502 means the
+  upstream service is not responding: either the BFF could not reach it, or
+  the upstream returned its own 502, which the BFF passes through. Both render
+  `UnreachableServiceFallback` instead of the bare status line. Feature and
+  route code still never inspects status.
 - `AsyncBoundary` isolates suspense and errors below the route, for a panel
   that reads non-awaited data and may fail on its own.
 
@@ -187,6 +193,22 @@ Pages own data and orchestration. Everything below them renders.
   Deciding what a user may do is not.
 - State lives as locally as it can. There is no global store; TanStack Query
   owns server state.
+
+## Graphs
+
+Graphs use React Flow (`@xyflow/react`). A feature renders `<ReactFlow>`
+directly. `ui/src/components/Topology/` holds only shared helpers with their
+own logic, such as `TopologyControls`.
+
+- Theme React Flow through its `--xy-*` variables, mapped to KUI tokens in
+  `ui/src/styles.css`. Style one node or edge through its `className` or
+  `style`.
+- Define `nodeTypes` and `edgeTypes` at module scope.
+- Keep `nodes` and `edges` stable between renders. Derive them in `useMemo`
+  from inputs that keep their reference. A new array makes React Flow process
+  every node again, which can undo the initial fit.
+- `fitView` fits the first set of nodes only. To fit again when the set
+  changes, remount the graph with a `key`.
 
 ## Mocking
 

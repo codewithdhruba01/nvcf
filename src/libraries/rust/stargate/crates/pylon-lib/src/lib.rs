@@ -57,7 +57,8 @@ pub use quic_http_tunnel::{
     UpstreamBackend, start_quic_http_tunnel, start_reverse_quic_tunnel,
 };
 pub use registration::{
-    ClientError, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT, InferenceServerRegistrationClient,
+    ClientError, DEFAULT_REGISTRATION_ACK_TIMEOUT, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+    DEFAULT_WATCH_IDLE_TIMEOUT, InferenceServerRegistrationClient,
     InferenceServerRegistrationConfig,
 };
 pub use request_observer::{
@@ -67,10 +68,12 @@ pub use request_quality_monitor::RequestQualityMonitorConfig;
 pub use runtime_state::{CurrentModelStats, PylonRuntimeState, RequestObservationEvent};
 pub use stats::{
     EngineStatsStreamConfig, EngineStatsStreamHandle, EngineStatsStreamMode, MetricsServerHandle,
-    PylonMetrics, RequestCounterUpdate, RequestCounterUpdateInput, StatsAggregatorUpdate,
-    StatsCollectorConfig, StatsCollectorHandle, StatsUpdateSource,
+    PylonMetrics, RequestCounterUpdate, RequestCounterUpdateInput, StartupReadiness,
+    StatsAggregatorUpdate, StatsCollectorConfig, StatsCollectorHandle, StatsUpdateSource,
     parse_engine_stats_line_for_benchmark, start_engine_stats_stream, start_metrics_server,
     start_stats_collector, start_stats_collector_with_engine_stats,
     stats_aggregator_update_channel,
 };
-pub use upstream_health::{DEFAULT_UPSTREAM_HEALTH_PATHS, UpstreamHealthPaths};
+pub use upstream_health::{
+    DEFAULT_UPSTREAM_HEALTH_PATHS, ReadinessGate, ReadinessGateError, UpstreamHealthPaths,
+};

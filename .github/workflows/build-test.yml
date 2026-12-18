@@ -94,6 +94,32 @@ jobs:
         if: ${{ !cancelled() }}
         run: ./tools/ci/check-go-codegen src/libraries/go/lib --install k8s.io/code-generator/cmd/deepcopy-gen@v0.34.2 --command 'make codegen-update'
 
+      # The CLI embeds two public user skills (nvcf-self-managed-cli and
+      # nvcf-self-managed-installation) from ai-tooling/user/skills.
+      # Runs here because this job is not filtered by paths.
+      #
+      # The setup-go step above reads the anchor's go directive, which is
+      # older than the Go release the CLI module requires. Select the CLI's
+      # version explicitly so the check does not depend on an implicit
+      # toolchain download. This stays the last Go step in the job.
+      - name: Set up Go for nvcf-cli
+        if: ${{ !cancelled() }}
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/clis/nvcf-cli/go.mod
+          cache: false
+
+      - name: Run nvcf-cli embedded skill data freshness check
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          # check-go-codegen compares tracked content only. If the generated
+          # file were deleted, the generator would recreate it untracked and
+          # the comparison would pass.
+          git ls-files --error-unmatch -- \
+            src/clis/nvcf-cli/internal/agentskill/skilldata_generated.go >/dev/null
+          ./tools/ci/check-go-codegen src/clis/nvcf-cli --command 'go generate ./internal/agentskill/...'
+
   helm-charts:
     name: helm charts
     runs-on: ubuntu-latest
@@ -160,6 +186,7 @@ jobs:
           make -C deploy/helm/nvca-operator test-resource-quantity-schema
           make -C deploy/helm/nvca-operator test-sibling-image-repositories
           make -C deploy/helm/nvca-operator test-worker-timeouts-schema
+          make -C deploy/helm/nvca-operator test-env-overrides-schema
           make -C deploy/helm/nvca-operator test-cluster-validator
           make -C deploy/helm/nvca-operator test-byoo-fluent-bit-image
           make -C deploy/helm/nvca-operator test-self-managed-nvca-image-reference
@@ -175,6 +202,39 @@ jobs:
       - name: Run self-managed Helmfile render tests
         run: make -C deploy/stacks/self-managed test
 
+      - name: Test the pinned state-metrics chart NetworkPolicy
+        if: >-
+          github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          NGC_KEY: ${{ secrets.NGC_NCP_DEV_KEY }}
+          REGISTRY: ${{ secrets.NCP_DEV_REGISTRY }}
+        run: |
+          set -euo pipefail
+          : "${NGC_KEY:?NGC_NCP_DEV_KEY is required for the published chart check}"
+          : "${REGISTRY:?NCP_DEV_REGISTRY is required for the published chart check}"
+          registry_base="${REGISTRY%/}"
+          export NVCF_PUBLISHED_CHART_REGISTRY="${registry_base%%/*}"
+          export NVCF_PUBLISHED_CHART_REPOSITORY="${registry_base#*/}"
+          if [ "$NVCF_PUBLISHED_CHART_REGISTRY" = "$NVCF_PUBLISHED_CHART_REPOSITORY" ]; then
+            echo "::error::NCP_DEV_REGISTRY must contain a registry host and repository path"
+            exit 1
+          fi
+          registry_config="$(mktemp -d)"
+          trap 'rm -rf "$registry_config"' EXIT
+          export HELM_REGISTRY_CONFIG="$registry_config/config.json"
+          printf '%s' "$NGC_KEY" | helm registry login "$NVCF_PUBLISHED_CHART_REGISTRY" \
+            -u '$oauthtoken' --password-stdin
+          unset NGC_KEY
+          make -C deploy/stacks/self-managed test-state-metrics-published-network-policy
+
+      - name: Report the published chart check for fork pull requests
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::notice::The published state-metrics chart check requires registry credentials. It runs on trusted repository branches and merge groups. Fork pull requests run the offline render tests."
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: tools/go-toolchain/go.mod
@@ -189,6 +249,11 @@ jobs:
           NVCF_IMAGE_CATALOG_E2E: "1"
         run: go test -C tools/docs-version-sync -run '^(TestChartImageCoverage|TestChartImageCoverageReportsEachFailure|TestImageCatalogRepositoriesReuseNamesAcrossCharts)$' -count=1
 
+      - name: Check image sources for every Helmfile stack
+        env:
+          NVCF_IMAGE_CATALOG_E2E: "1"
+        run: go test -C tools/docs-version-sync -run '^(TestStackImageSources|TestStackImageSourcesReportsEachFailure)$' -count=1
+
       - name: Test NATS and OpenBao chart image guards
         env:
           NVCF_IMAGE_CATALOG_E2E: "1"
@@ -202,6 +267,9 @@ jobs:
 
       - name: Test grpc-proxy HTTP/3 chart rendering
         run: bash deploy/helm/grpc-proxy/tests/http3-render.sh
+
+      - name: Test grpc-proxy chart probes
+        run: bash deploy/helm/grpc-proxy/tests/probes-render.sh
 
       - name: Run Stargate dev stack render tests
         run: python3 -m unittest discover -s deploy/stacks/stargate-dev/tests

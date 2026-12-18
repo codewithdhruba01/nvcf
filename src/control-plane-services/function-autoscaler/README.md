@@ -171,6 +171,20 @@ The service uses YAML configuration with the following key sections:
 - `metrics`: Prometheus and OpenTelemetry settings
 - `tracing`: Distributed tracing configuration
 
+#### Cassandra TLS
+
+With `cassandra.ssl.enabled: true`, the client verifies that the server
+certificate chains to the CA in the `cassandra_ssl.tls_cert` secret.
+The configured CA can be a root CA or the intermediate CA that issued the server certificate.
+The client does not check the certificate's host name or IP address. The Cassandra
+driver connects to node addresses it discovers and gives the TLS layer no
+peer identity to compare. Any certificate that CA issues is therefore accepted
+as a Cassandra node. Use a CA that issues certificates only to the Cassandra
+cluster, not a shared cluster or organization CA.
+
+`cassandra.ssl.verify_peer: false` turns chain verification off. Use it only
+for test clusters.
+
 ## Monitoring & Observability
 
 ### Health Endpoints

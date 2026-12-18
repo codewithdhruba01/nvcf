@@ -9,7 +9,8 @@ package agent
 // (checkpoint-restore/criu#267), and registrations that would not survive
 // a restore anyway. The GPU tool's mx-pause has ModelExpress in each
 // process drop that state, and fails while any RDMA device is still held
-// (NCCL or NIXL KV over RDMA outside ModelExpress); mx-resume registers
+// (NIXL KV, or NCCL with its own verbs; NCCL's through the GPU library's
+// verbs, NCCL_IBVERBS_LIB, are closed at the suspend); mx-resume registers
 // the weights again and publishes them under a new worker id. A capture
 // pauses a ModelExpress worker right before its suspend, after the
 // instance is held and the capture claimed, so a skipped or retried
@@ -20,7 +21,6 @@ package agent
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 )
 
@@ -41,7 +42,7 @@ const (
 
 // errMXPauseRefused is an mx-pause that failed: a process still holds
 // RDMA outside ModelExpress, or its ModelExpress is too old to pause.
-var errMXPauseRefused = errors.New("ModelExpress could not release the worker's RDMA state")
+var errMXPauseRefused = report.Sentinel(report.NewCode("MX_PAUSE_REFUSED"), report.Msg("ModelExpress could not release the worker's RDMA state"))
 
 // gpushareMXSupported reports whether the GPU tool (its binary's text,
 // gpuToolText) has mx-pause and mx-resume. "" is false.
@@ -156,14 +157,14 @@ func pauseModelExpress(ctx context.Context, modelExpress bool, toolText string, 
 		return false, nil
 	}
 	t0 := time.Now()
-	out, err := gpushareMX(ctx, hostPID, "mx-pause", "", pids)
+	_, err = gpushareMX(ctx, hostPID, "mx-pause", "", pids)
 	if err != nil {
 		// Some processes may have paused before one refused: put them back.
 		resumeModelExpress(ctx, hostPID, "", pids, log)
 		return false, fmt.Errorf("%w: %w", errMXPauseRefused, err)
 	}
 	log.WithFields(logrus.Fields{"pids": pids, "duration": time.Since(t0).Round(time.Millisecond).String()}).
-		Info("gpushare: ModelExpress released its RDMA state for the capture: " + lastLines(out, 1))
+		Info("gpushare: ModelExpress released its RDMA state for the capture")
 	return true, nil
 }
 
@@ -173,13 +174,13 @@ func pauseModelExpress(ctx context.Context, modelExpress bool, toolText string, 
 // shares its weights with peers.
 func resumeModelExpress(ctx context.Context, hostPID int, host string, pids []int, log *logrus.Entry) {
 	t0 := time.Now()
-	out, err := gpushareMX(context.WithoutCancel(ctx), hostPID, "mx-resume", host, pids)
+	_, err := gpushareMX(context.WithoutCancel(ctx), hostPID, "mx-resume", host, pids)
 	l := log.WithFields(logrus.Fields{"pids": pids, "host": host, "duration": time.Since(t0).Round(time.Millisecond).String()})
 	if err != nil {
 		l.WithError(err).Warn("gpushare: ModelExpress did not resume; the worker serves, but no longer shares its weights with peers")
 		return
 	}
-	l.Info("gpushare: ModelExpress resumed: " + lastLines(out, 1))
+	l.Info("gpushare: ModelExpress resumed")
 }
 
 // sourceRunsOn reports whether a capture's source runs on after it: its
@@ -230,8 +231,8 @@ func mxPausable(procBase string, sessionHostPID int) map[int]bool {
 // releasedByMXPause turns the RDMA findings of the processes in pausable
 // (mxPausable) from blocking into information: the capture has
 // ModelExpress in them release their RDMA right before its suspend, and
-// fails there, before the instance is stopped, if any is still held (NCCL
-// or NIXL KV outside ModelExpress). RDMA of any other process still
+// fails there, before the instance is stopped, if any is still held (NIXL
+// KV, or NCCL with its own verbs). RDMA of any other process still
 // blocks: mx-pause does not check it, and the dump would fail on it.
 func releasedByMXPause(fs []PreflightFinding, pausable map[int]bool) []PreflightFinding {
 	out := make([]PreflightFinding, len(fs))
