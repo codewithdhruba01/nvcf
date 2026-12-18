@@ -59,6 +59,7 @@ func Run() {
 
 func NewRootCommand(ctx context.Context) *cobra.Command {
 	var cfgFile string
+	var cfg configs.Config
 	var w *worker.Worker
 
 	rootCmd := &cobra.Command{
@@ -75,7 +76,7 @@ func NewRootCommand(ctx context.Context) *cobra.Command {
 				v.MustBindEnv(flag.Name)
 			})
 
-			cfg := configs.Config{}
+			cfg = configs.Config{}
 			err = v.Unmarshal(&cfg)
 			if err != nil {
 				return types.NewInternalError(err)
@@ -111,7 +112,12 @@ func NewRootCommand(ctx context.Context) *cobra.Command {
 			if err := w.Run(ctx); err != nil {
 				if cause := context.Cause(ctx); shutdown.IsSignalError(cause) {
 					if !errors.Is(err, context.Canceled) {
-						zap.L().Warn("worker exited with error during shutdown", zap.Error(err))
+						zap.L().Warn("worker exited with error during shutdown",
+							zap.String("function_id", cfg.FunctionId),
+							zap.String("nca_id", cfg.NcaId),
+							zap.String("instance_id", cfg.InstanceId),
+							zap.Error(err),
+						)
 					}
 					return cause
 				}
