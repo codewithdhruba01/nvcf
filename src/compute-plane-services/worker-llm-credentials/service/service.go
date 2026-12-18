@@ -19,6 +19,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/signal"
 	"reflect"
@@ -109,6 +110,9 @@ func NewRootCommand(ctx context.Context) *cobra.Command {
 
 			if err := w.Run(ctx); err != nil {
 				if cause := context.Cause(ctx); shutdown.IsSignalError(cause) {
+					if !errors.Is(err, context.Canceled) {
+						zap.L().Warn("worker exited with error during shutdown", zap.Error(err))
+					}
 					return cause
 				}
 				return types.NewInternalError(err)

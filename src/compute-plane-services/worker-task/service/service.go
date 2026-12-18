@@ -146,7 +146,14 @@ func NewRootCommand(ctx context.Context, logger *logs.ZapLogger, startupTime tim
 						workerTerminationPeriod := min(20*terminationGracePeriod/100, configs.MaxTerminationPeriod)
 						// Wait for wrapping up ongoing uploads and sending final task results
 						// before cancel child goroutines and terminate.
-						time.Sleep(terminationGracePeriod - workerTerminationPeriod)
+						if waitDuration := terminationGracePeriod - workerTerminationPeriod; waitDuration > 0 {
+							timer := time.NewTimer(waitDuration)
+							select {
+							case <-timer.C:
+							case <-ctx.Done():
+								timer.Stop()
+							}
+						}
 					} else {
 						zap.L().Error("Pre stop check failed, terminating", zap.Error(err))
 					}
