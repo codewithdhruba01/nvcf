@@ -45,6 +45,7 @@ go_test(
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/nvkit/shutdown",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/version",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_worker//test/testutils",
+        "@com_github_dsx_ai_factory_nvcf_src_libraries_go_worker//types",
         "@com_github_spf13_viper//:viper",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",

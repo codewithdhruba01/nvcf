@@ -34,6 +34,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/logs"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/shutdown"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
+	sharedTypes "github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/types"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -506,6 +507,11 @@ func TestIsFatalRunError(t *testing.T) {
 		{
 			name: "wrapped untyped SIGTERM is not fatal",
 			err:  fmt.Errorf("run error: %w", errors.New("received signal terminated")),
+			want: false,
+		},
+		{
+			name: "worker terminated ungracefully during active task is not fatal",
+			err:  sharedTypes.NewInternalError(types.ErrWorkerTerminatedUngracefully),
 			want: false,
 		},
 		{

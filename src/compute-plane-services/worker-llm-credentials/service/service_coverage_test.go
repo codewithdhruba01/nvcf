@@ -302,3 +302,64 @@ func TestIsFatalRunError(t *testing.T) {
 		})
 	}
 }
+
+type failingConnectServer struct {
+	pb.UnimplementedWorkerServer
+	attempted chan struct{}
+}
+
+func (s *failingConnectServer) ConnectOnce(_ context.Context, _ *pb.WorkerConnect) (*pb.WorkerConnectOnceResponse, error) {
+	select {
+	case <-s.attempted:
+	default:
+		close(s.attempted)
+	}
+	return nil, errors.New("unavailable")
+}
+
+// TestNewRootCommand_SIGTERMWhileConnecting verifies that a SIGTERM arriving
+// while ConnectIndefinitely is retrying returns a shutdown signal error so
+// Run does not treat the cancellation as a fatal panic.
+func TestNewRootCommand_SIGTERMWhileConnecting(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := grpc.NewServer()
+	attempted := make(chan struct{})
+	pb.RegisterWorkerServer(srv, &failingConnectServer{attempted: attempted})
+	go func() {
+		_ = srv.Serve(lis)
+	}()
+	t.Cleanup(srv.Stop)
+
+	setWorkerEnv(t, "http://"+lis.Addr().String())
+
+	cmd := NewRootCommand(context.Background())
+	execErr := make(chan error, 1)
+	go func() {
+		execErr <- cmd.Execute()
+	}()
+
+	select {
+	case <-attempted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ConnectOnce was never attempted within deadline")
+	}
+
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+
+	select {
+	case err := <-execErr:
+		if !shutdown.IsSignalError(err) {
+			t.Fatalf("Execute should return a signal error on SIGTERM while connecting, got: %v", err)
+		}
+		if isFatalRunError(err) {
+			t.Fatalf("isFatalRunError(%v) = true, want false", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Execute did not return after SIGTERM within deadline")
+	}
+}

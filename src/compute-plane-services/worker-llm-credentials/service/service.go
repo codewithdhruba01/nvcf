@@ -88,10 +88,10 @@ func NewRootCommand(ctx context.Context) *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx, cancel := context.WithCancel(ctx)
+			ctx, cancel := context.WithCancelCause(ctx)
 			defer func() {
 				if ctx.Err() == nil {
-					cancel()
+					cancel(nil)
 				}
 			}()
 
@@ -99,11 +99,14 @@ func NewRootCommand(ctx context.Context) *cobra.Command {
 			signalChan := make(chan os.Signal, 1)
 			signal.Notify(signalChan, shutdown.Signals()...)
 			go func() {
-				<-signalChan
-				cancel()
+				sig := <-signalChan
+				cancel(shutdown.NewSignalError(sig))
 			}()
 
 			if err := w.Run(ctx); err != nil {
+				if cause := context.Cause(ctx); shutdown.IsSignalError(cause) {
+					return cause
+				}
 				return types.NewInternalError(err)
 			}
 			return nil

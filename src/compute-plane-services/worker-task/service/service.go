@@ -19,6 +19,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -62,7 +63,7 @@ var workerEnvAliases = map[string][]string{
 // isFatalRunError reports whether a terminal error from the root command is a
 // genuine failure rather than the expected response to a shutdown signal.
 func isFatalRunError(err error) bool {
-	return err != nil && !shutdown.IsSignalError(err)
+	return err != nil && !shutdown.IsSignalError(err) && !errors.Is(err, types.ErrWorkerTerminatedUngracefully)
 }
 
 // Run is the entrypoint for the NVCT worker service.
@@ -74,6 +75,10 @@ func Run() {
 
 	rootCmd := NewRootCommand(context.Background(), logger, startupTime)
 	err := rootCmd.Execute()
+	if errors.Is(err, types.ErrWorkerTerminatedUngracefully) {
+		utils.ExitReason(err)
+		return
+	}
 	if isFatalRunError(err) {
 		utils.ExitReason(err)
 		zap.S().Panic(err)
@@ -122,10 +127,10 @@ func NewRootCommand(ctx context.Context, logger *logs.ZapLogger, startupTime tim
 			return w.Setup(withHttpServer)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx, cancel := context.WithCancel(ctx)
+			ctx, cancel := context.WithCancelCause(ctx)
 			defer func() {
 				if ctx.Err() == nil {
-					cancel()
+					cancel(nil)
 				}
 			}()
 
@@ -133,7 +138,7 @@ func NewRootCommand(ctx context.Context, logger *logs.ZapLogger, startupTime tim
 			signalChan := make(chan os.Signal, 1)
 			signal.Notify(signalChan, shutdown.Signals()...)
 			go func() {
-				<-signalChan
+				sig := <-signalChan
 				if err := w.PreStopCheck(ctx); err == nil {
 					zap.L().Info("Pre stop check passed, wait for graceful termination")
 					workerTerminationPeriod := min(20*terminationGracePeriod/100, configs.MaxTerminationPeriod)
@@ -143,10 +148,19 @@ func NewRootCommand(ctx context.Context, logger *logs.ZapLogger, startupTime tim
 				} else {
 					zap.L().Error("Pre stop check failed, terminating", zap.Error(err))
 				}
-				cancel()
+				cancel(shutdown.NewSignalError(sig))
 			}()
 
-			return w.Run(ctx, withHttpServer)
+			if err := w.Run(ctx, withHttpServer); err != nil {
+				if cause := context.Cause(ctx); shutdown.IsSignalError(cause) {
+					if errors.Is(err, types.ErrWorkerTerminatedUngracefully) {
+						utils.ExitReason(err)
+					}
+					return cause
+				}
+				return err
+			}
+			return nil
 		},
 	}
 
