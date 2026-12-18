@@ -335,11 +335,18 @@ func TestNewRootCommand_SIGTERMWhileConnecting(t *testing.T) {
 
 	setWorkerEnv(t, "http://"+lis.Addr().String())
 
-	cmd := NewRootCommand(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
+	cmd := NewRootCommand(ctx)
 	execErr := make(chan error, 1)
+	execDone := make(chan struct{})
 	go func() {
+		defer close(execDone)
 		execErr <- cmd.Execute()
 	}()
+	t.Cleanup(func() {
+		cancel()
+		<-execDone
+	})
 
 	select {
 	case <-attempted:

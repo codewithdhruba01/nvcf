@@ -98,9 +98,13 @@ func NewRootCommand(ctx context.Context) *cobra.Command {
 			// Wait for shutdown signals and terminate the worker gracefully
 			signalChan := make(chan os.Signal, 1)
 			signal.Notify(signalChan, shutdown.Signals()...)
+			defer signal.Stop(signalChan)
 			go func() {
-				sig := <-signalChan
-				cancel(shutdown.NewSignalError(sig))
+				select {
+				case sig := <-signalChan:
+					cancel(shutdown.NewSignalError(sig))
+				case <-ctx.Done():
+				}
 			}()
 
 			if err := w.Run(ctx); err != nil {

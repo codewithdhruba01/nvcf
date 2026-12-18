@@ -137,18 +137,22 @@ func NewRootCommand(ctx context.Context, logger *logs.ZapLogger, startupTime tim
 			// Wait for shutdown signals and terminate the worker gracefully
 			signalChan := make(chan os.Signal, 1)
 			signal.Notify(signalChan, shutdown.Signals()...)
+			defer signal.Stop(signalChan)
 			go func() {
-				sig := <-signalChan
-				if err := w.PreStopCheck(ctx); err == nil {
-					zap.L().Info("Pre stop check passed, wait for graceful termination")
-					workerTerminationPeriod := min(20*terminationGracePeriod/100, configs.MaxTerminationPeriod)
-					// Wait for wrapping up ongoing uploads and sending final task results
-					// before cancel child goroutines and terminate.
-					time.Sleep(terminationGracePeriod - workerTerminationPeriod)
-				} else {
-					zap.L().Error("Pre stop check failed, terminating", zap.Error(err))
+				select {
+				case sig := <-signalChan:
+					if err := w.PreStopCheck(ctx); err == nil {
+						zap.L().Info("Pre stop check passed, wait for graceful termination")
+						workerTerminationPeriod := min(20*terminationGracePeriod/100, configs.MaxTerminationPeriod)
+						// Wait for wrapping up ongoing uploads and sending final task results
+						// before cancel child goroutines and terminate.
+						time.Sleep(terminationGracePeriod - workerTerminationPeriod)
+					} else {
+						zap.L().Error("Pre stop check failed, terminating", zap.Error(err))
+					}
+					cancel(shutdown.NewSignalError(sig))
+				case <-ctx.Done():
 				}
-				cancel(shutdown.NewSignalError(sig))
 			}()
 
 			if err := w.Run(ctx, withHttpServer); err != nil {
